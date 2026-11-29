@@ -619,3 +619,878 @@ The namespace label `kubernetes.io/metadata.name` is automatically populated by 
 Cilium provides DNS-aware policies and FQDN-based egress rules.
 
 ---
+
+## How NetworkPolicy Is Enforced
+
+Kubernetes stores and distributes NetworkPolicy resources through its API. It does not itself implement packet filtering.
+
+The CNI plugin is responsible for enforcing the policy.
+
+For example:
+
+### Calico
+
+Calico can enforce network policy using Linux networking mechanisms such as iptables or its eBPF datapath, depending on its configuration.
+
+### Cilium
+
+Cilium uses eBPF programs in the Linux kernel to enforce network policy.
+
+A simplified flow is:
+
+```text
+NetworkPolicy resource
+        |
+        v
+Kubernetes API Server
+        |
+        v
+Cilium Agent on each node
+        |
+        v
+Policy evaluation and endpoint identity
+        |
+        v
+eBPF programs and policy maps
+        |
+        v
+Linux kernel packet processing
+        |
+        v
+Traffic allowed or dropped
+```
+
+The Cilium agent watches Kubernetes resources and translates applicable policies into enforcement state for the Pods running on its node.
+
+The enforcement does not require a separate userspace firewall process to inspect every packet.
+
+### Why eBPF?
+
+eBPF allows Cilium to attach programs to relevant networking paths in the Linux kernel.
+
+These programs can inspect packet metadata, identify endpoints, evaluate policy, and make allow/drop decisions.
+
+Cilium can therefore enforce policies at the kernel networking layer without depending on a large collection of manually managed iptables rules.
+
+---
+
+## 11. Cilium's Identity-Based Policy Model
+
+One of Cilium's important differences is its identity-based networking model.
+
+Traditional IP-based filtering identifies endpoints using their IP addresses.
+
+Cilium can identify endpoints using security identities derived from their labels.
+
+For example, consider:
+
+```text
+Pod A:
+  app=frontend
+  namespace=production
+
+Pod B:
+  app=backend
+  namespace=production
+```
+
+Cilium associates labels with security identities. Pods with equivalent relevant labels can share an identity.
+
+The identity represents the endpoint's security-relevant attributes, rather than relying solely on its IP address.
+
+This has an important consequence:
+
+When a Pod is recreated and receives a different IP address, its security identity can remain the same if its relevant labels remain the same.
+
+Cilium can then continue applying the appropriate policy without requiring administrators to maintain lists of changing Pod IP addresses.
+
+### Identity and Cluster Communication
+
+For traffic between nodes, Cilium can carry endpoint identity information in its datapath, depending on the networking mode and configuration.
+
+The receiving node can use this identity to evaluate whether the source endpoint is permitted to communicate with the destination endpoint.
+
+This is particularly useful in clusters where Pods move between nodes and receive different IP addresses.
+
+---
+
+## 12. Cilium Network Policy Resources
+
+Cilium provides two main custom resources for defining extended policies.
+
+### CiliumNetworkPolicy (CNP)
+
+A `CiliumNetworkPolicy` applies within a namespace.
+
+It uses `endpointSelector` to select destination endpoints and provides Cilium-specific fields for describing traffic sources, destinations, ports, and Layer 7 rules.
+
+Example:
+
+```yaml
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: backend-policy
+  namespace: production
+spec:
+  description: "Allow frontend access to backend"
+  endpointSelector:
+    matchLabels:
+      app: backend
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            app: frontend
+            k8s:io.kubernetes.pod.namespace: production
+      toPorts:
+        - ports:
+            - port: "8080"
+              protocol: TCP
+```
+
+The important fields are:
+
+| Field | Purpose |
+|---|---|
+| `description` | Human-readable description of the policy. |
+| `endpointSelector` | Selects the destination endpoints to protect. |
+| `ingress` | Defines allowed incoming traffic. |
+| `egress` | Defines allowed outgoing traffic. |
+| `fromEndpoints` | Selects source endpoints by identity labels. |
+| `toEndpoints` | Selects destination endpoints by identity labels. |
+| `fromEntities` | Selects predefined Cilium entities as traffic sources. |
+| `toEntities` | Selects predefined Cilium entities as destinations. |
+| `toPorts` | Restricts traffic by destination port and optionally Layer 7 rules. |
+| `toFQDNs` | Selects external destinations using DNS names or patterns. |
+
+The `k8s:` prefix identifies labels originating from Kubernetes metadata.
+
+For example:
+
+```yaml
+k8s:io.kubernetes.pod.namespace: production
+```
+
+matches Pods in the `production` namespace.
+
+### CiliumClusterwideNetworkPolicy (CCNP)
+
+A `CiliumClusterwideNetworkPolicy` is not restricted to a single namespace.
+
+Example:
+
+```yaml
+apiVersion: cilium.io/v2
+kind: CiliumClusterwideNetworkPolicy
+metadata:
+  name: restrict-production
+spec:
+  endpointSelector:
+    matchLabels:
+      k8s:io.kubernetes.pod.namespace: production
+  ingress:
+    - fromEntities:
+        - cluster
+```
+
+This selects matching endpoints across the cluster and allows ingress from the Cilium `cluster` entity.
+
+A cluster-wide policy can be useful for enforcing organizational security requirements, such as baseline rules that must apply across namespaces.
+
+**Important:** Cilium policy selection and rule evaluation have their own semantics. Do not assume that adding a Cilium deny policy works exactly like adding another standard Kubernetes NetworkPolicy. Cilium's deny policies have their own precedence and behavior.
+
+---
+
+## 13. Cilium Entities
+
+Cilium provides predefined entities that represent categories of network endpoints.
+
+Instead of selecting individual Pods, an entity can represent a broader group.
+
+Common entities include:
+
+| Entity | Meaning |
+|---|---|
+| `all` | All traffic endpoints. |
+| `world` | Endpoints outside the cluster. |
+| `cluster` | Endpoints inside the local cluster. |
+| `host` | The local node's host endpoint. |
+| `remote-node` | Other cluster nodes. |
+| `health` | Cilium health endpoints. |
+| `ingress` | Cilium ingress-related identity. |
+| `init` | Endpoints with the reserved init identity. |
+| `unmanaged` | Unmanaged endpoints. |
+
+For example, allow egress to destinations outside the cluster:
+
+```yaml
+egress:
+  - toEntities:
+      - world
+```
+
+Or allow ingress from other Pods and endpoints within the cluster:
+
+```yaml
+ingress:
+  - fromEntities:
+      - cluster
+```
+
+Entities are useful when the intended security boundary is broader than a specific Pod label selector.
+
+The exact set of entities and their applicability should be checked against the Cilium version and configuration being used.
+
+---
+
+## 14. Cilium Layer 7 Network Policies
+
+Standard Kubernetes NetworkPolicy works at Layer 3 and Layer 4.
+
+It can restrict traffic using:
+
+- IP addresses and CIDR ranges
+- TCP, UDP, and supported protocols
+- Destination ports
+
+It cannot express rules such as:
+
+- Allow only `GET` requests.
+- Allow access to `/api/users`.
+- Deny access to `/admin`.
+- Require a specific HTTP header.
+
+Cilium extends network policy to Layer 7 for supported application protocols.
+
+For HTTP policy enforcement, Cilium redirects matching traffic through an Envoy proxy. Envoy inspects the HTTP request and applies the configured L7 rules.
+
+A simplified flow:
+
+```text
+Application Pod
+      |
+      v
+Cilium eBPF policy enforcement
+      |
+      v
+Envoy proxy
+      |
+      v
+HTTP request inspection
+      |
+      v
+Request allowed or rejected
+      |
+      v
+Destination Pod
+```
+
+### Example: Allow only GET /public
+
+```yaml
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: backend-http-policy
+  namespace: production
+spec:
+  description: "Allow only GET /public from frontend"
+  endpointSelector:
+    matchLabels:
+      app: backend
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            app: frontend
+            k8s:io.kubernetes.pod.namespace: production
+      toPorts:
+        - ports:
+            - port: "8080"
+              protocol: TCP
+          rules:
+            http:
+              - method: "GET"
+                path: "/public"
+```
+
+Explanation:
+
+- `endpointSelector` selects backend Pods.
+- `fromEndpoints` selects frontend Pods in the production namespace.
+- `toPorts` restricts the rule to TCP port 8080.
+- `rules.http` defines HTTP-specific conditions.
+- `method: GET` allows GET requests.
+- `path: /public` matches the specified request path.
+
+Requests using another method or a different path will not satisfy the HTTP allow rule.
+
+The HTTP path is matched using an extended POSIX regular expression. For exact matching, a pattern such as `/public$` is more precise than `/public`, because the latter can also match paths beginning with that string.
+
+For example:
+
+```yaml
+rules:
+  http:
+    - method: "GET"
+      path: "/public$"
+```
+
+### Matching HTTP Headers
+
+Cilium can also match HTTP headers.
+
+Example:
+
+```yaml
+rules:
+  http:
+    - method: "GET"
+      path: "/api"
+      headers:
+        - "X-Environment: production"
+```
+
+This allows matching requests that contain the specified header.
+
+**Important:** L7 policy is not a substitute for application authentication or authorization. It can restrict request characteristics, but it does not automatically establish that a user is authorized to access a resource.
+
+### Important L7 Considerations
+
+- L7 rules are attached to L4 port rules.
+- Cilium uses Envoy for supported L7 inspection.
+- L7 policies add proxying and inspection overhead.
+- The relevant Cilium agent and Envoy components must be available.
+- For HTTPS, Cilium cannot inspect encrypted HTTP paths and headers merely by observing encrypted packets. TLS visibility or termination must be configured appropriately for the use case.
+- L7 policy violations may result in application-level responses such as HTTP 403 rather than simply a silent packet drop.
+
+---
+
+## 15. Cilium DNS Policies and FQDN-Based Egress
+
+This is one of the most useful Cilium extensions.
+
+Standard Kubernetes NetworkPolicy cannot express:
+
+> Allow this Pod to connect only to `api.github.com`.
+
+It can allow an IP range or a selected Pod, but it does not understand DNS names as destinations.
+
+Cilium supports DNS-aware policies using:
+
+- DNS Layer 7 rules
+- `toFQDNs`
+
+### How toFQDNs Works
+
+Suppose a Pod needs to access:
+
+```text
+api.github.com
+```
+
+The destination IP address may change over time.
+
+Cilium can observe DNS responses through its DNS proxy and learn the IP addresses returned for the allowed domain.
+
+It then uses the learned IP addresses to enforce egress policy.
+
+Simplified flow:
+
+```text
+Application Pod
+      |
+      | DNS query: api.github.com
+      v
+Cilium DNS proxy
+      |
+      v
+DNS resolver
+      |
+      | DNS response containing IP address
+      v
+Cilium learns the returned IP
+      |
+      v
+Cilium updates FQDN-derived policy state
+      |
+      v
+Application connects to the learned IP
+```
+
+Cilium uses DNS response information and DNS TTLs to manage the IP addresses associated with FQDN policy rules.
+
+### Example: Allow access to api.github.com
+
+```yaml
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: allow-github-api
+  namespace: production
+spec:
+  description: "Allow backend Pods to access the GitHub API"
+  endpointSelector:
+    matchLabels:
+      app: backend
+  egress:
+    # Permit DNS queries to CoreDNS.
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s:k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+          rules:
+            dns:
+              - matchName: "api.github.com"
+
+    # Permit HTTPS connections to the learned IP addresses.
+    - toFQDNs:
+        - matchName: "api.github.com"
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+```
+
+Explanation:
+
+1. `endpointSelector` selects backend Pods.
+2. The first egress rule allows DNS requests to CoreDNS.
+3. `rules.dns` permits queries for `api.github.com`.
+4. `toFQDNs` identifies the domain whose resolved IP addresses can be used as egress destinations.
+5. The second rule permits TCP port 443 to those learned IP addresses.
+
+This is more flexible than maintaining a static list of external IP addresses.
+
+### matchName and matchPattern
+
+Cilium supports two useful matching methods:
+
+Exact domain:
+
+```yaml
+toFQDNs:
+  - matchName: "api.github.com"
+```
+
+Domain pattern:
+
+```yaml
+toFQDNs:
+  - matchPattern: "*.github.com"
+```
+
+`matchName` matches a specific domain.
+
+`matchPattern` allows matching a pattern of domain names.
+
+Be careful with wildcard patterns. Allowing `*.example.com` can provide access to more destinations than intended.
+
+### DNS Policy Is Not Automatically Domain-Based Application Authorization
+
+An important distinction:
+
+- DNS policy controls which DNS names can be queried.
+- `toFQDNs` controls which resolved destination IP addresses can be reached.
+- These mechanisms do not inspect the application-level URL path or authenticate the remote server's identity.
+
+Also, DNS interception and FQDN policies rely on a trusted DNS resolution path. Cilium recommends directing DNS policy enforcement toward trusted resolvers, such as the cluster DNS service, rather than allowing arbitrary DNS servers to influence the learned IP set.
+
+---
+
+## 16. Cilium Deny Policies
+
+Standard Kubernetes NetworkPolicy is additive and does not provide explicit deny rules.
+
+Cilium adds deny-policy capabilities.
+
+For example, a Cilium deny policy can explicitly deny traffic from a particular endpoint or entity.
+
+A simplified example:
+
+```yaml
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: deny-untrusted-ingress
+  namespace: production
+spec:
+  description: "Deny ingress from untrusted endpoints"
+  endpointSelector:
+    matchLabels:
+      app: backend
+  ingressDeny:
+    - fromEntities:
+        - world
+```
+
+This denies ingress traffic from the `world` entity to the selected backend endpoints.
+
+### Deny and Allow Precedence
+
+Cilium deny rules are not simply another additive allow rule.
+
+When applicable, Cilium deny rules take precedence over allow rules.
+
+This is useful when implementing policies such as:
+
+- Deny all external traffic to a sensitive workload.
+- Deny a particular source even if another broad allow policy exists.
+- Apply a cluster-wide security restriction.
+
+However, deny policies should be designed carefully. A broad deny rule can override connectivity that an application depends on.
+
+Use the Cilium documentation for the exact precedence and exceptions applicable to your Cilium release.
+
+---
+
+## 17. Cilium Policy Enforcement Modes
+
+Cilium has a configurable policy enforcement mode.
+
+The main modes are:
+
+| Mode | Behavior |
+|---|---|
+| `default` | Endpoints are unrestricted until selected by policy; selected directions become restricted. |
+| `always` | Policy enforcement is enabled for all endpoints, even if no policy selects them. |
+| `never` | Policy enforcement is disabled, even if policies select endpoints. |
+
+The common default is `default`.
+
+The mode can be configured through the Helm value:
+
+```yaml
+policyEnforcementMode: default
+```
+
+Or the corresponding Cilium agent configuration.
+
+### Per-Direction Enforcement
+
+In default mode, ingress and egress isolation are independent.
+
+For example, if a policy selects an endpoint and contains an ingress section, ingress becomes isolated.
+
+If it contains an egress section, egress becomes isolated.
+
+This is why you must inspect both directions when troubleshooting connectivity.
+
+### enableDefaultDeny
+
+Cilium policies also support `enableDefaultDeny` in applicable policy types.
+
+Example:
+
+```yaml
+spec:
+  enableDefaultDeny:
+    ingress: false
+    egress: false
+```
+
+This can prevent a policy from automatically switching the selected endpoint into default-deny mode for the specified direction.
+
+It is useful in special cases, such as observing or intercepting DNS traffic without intending to block unrelated traffic.
+
+However, it has important limitations. In particular, disabling default deny does not make restrictive L7 rules harmless. L7 rules can still restrict traffic.
+
+Do not use this field casually as a way to avoid understanding the policy's effect.
+
+---
+
+## 18. Host Policies and Host Firewall
+
+Standard Kubernetes NetworkPolicy primarily protects Pod networking. It is not a general firewall for Kubernetes nodes.
+
+Cilium provides Host Firewall capabilities for protecting node-level networking.
+
+Host policies use `CiliumClusterwideNetworkPolicy`, but use a `nodeSelector` rather than an `endpointSelector`.
+
+Example:
+
+```yaml
+apiVersion: cilium.io/v2
+kind: CiliumClusterwideNetworkPolicy
+metadata:
+  name: protect-worker-nodes
+spec:
+  nodeSelector:
+    matchLabels:
+      node-role: worker
+  ingress:
+    - fromEntities:
+        - cluster
+    - toPorts:
+        - ports:
+            - port: "22"
+              protocol: TCP
+```
+
+This is a simplified example of a host policy targeting nodes labeled `node-role=worker`.
+
+Host Firewall must be enabled in Cilium's configuration. Merely creating a host policy does not enable the feature.
+
+For example, the Helm configuration includes:
+
+```yaml
+hostFirewall:
+  enabled: true
+```
+
+Host policies require careful planning because they can affect access to the Kubernetes API server, SSH, etcd, node services, and other critical infrastructure.
+
+Do not confuse:
+
+- Pod NetworkPolicy: protects Pod endpoints.
+- Host Firewall policy: protects node/host networking.
+
+---
+
+## 19. Important NetworkPolicy Caveats
+
+### 19.1. NetworkPolicy Is Namespace-Scoped
+
+A standard NetworkPolicy only selects Pods in its own namespace.
+
+To select Pods from other namespaces as sources or destinations, use `namespaceSelector`.
+
+Cilium's CNP and CCNP provide additional selection mechanisms.
+
+### 19.2. HostNetwork Pods
+
+Pods using:
+
+```yaml
+hostNetwork: true
+```
+
+share the node's network namespace.
+
+Their traffic does not behave like ordinary Pod-network traffic, so standard Pod NetworkPolicy should not be assumed to protect them in the same way.
+
+Cilium Host Firewall is a separate mechanism for host-level protection.
+
+### 19.3. Node and External Traffic
+
+Traffic involving nodes, host-networked workloads, Services, load balancers, and external addresses can be affected by routing, NAT, and implementation-specific behavior.
+
+For example, source IP addresses may be rewritten before policy evaluation.
+
+Kubernetes does not define every detail of how `ipBlock` interacts with all possible NAT and Service implementations.
+
+Therefore, test policies in the actual cluster and network path.
+
+### 19.4. Health Checks and Probes
+
+Kubelet probes, node-originated traffic, and traffic involving host networking can have different paths from ordinary Pod-to-Pod communication.
+
+Do not assume that allowing traffic from an application Pod automatically permits node-originated probes.
+
+Validate the actual path and enforcement behavior for your CNI and cluster configuration.
+
+### 19.5. Policies Are Applied Dynamically
+
+When Pods are created, deleted, or moved to other nodes, Cilium updates the endpoint and policy state.
+
+You do not need to maintain static Pod IP lists when using label-based endpoint selection.
+
+### 19.6. Policy Does Not Replace Other Security Controls
+
+NetworkPolicy is one layer of workload security.
+
+It does not replace:
+
+- Application authentication and authorization
+- TLS encryption
+- Kubernetes RBAC
+- Pod Security Standards
+- Node firewall rules
+- External firewall and WAF controls
+
+Use multiple security layers where appropriate.
+
+---
+
+## 20. Real-World Application Policy Design
+
+Consider a typical three-tier application:
+
+```text
+                Internet
+                   |
+                   v
+               Frontend
+                   |
+                   v
+                  API
+                   |
+                   v
+                Database
+```
+
+A reasonable network access design might be:
+
+| Workload | Ingress allowed | Egress allowed |
+|---|---|---|
+| Frontend | External traffic through the approved entry point | API |
+| API | Frontend | Database and required external services |
+| Database | API | Only required database dependencies, if any |
+
+The idea is to avoid unrestricted connectivity between application tiers.
+
+For example:
+
+- The frontend should not connect directly to the database.
+- The database should not accept connections from arbitrary Pods.
+- The API should only receive traffic from approved application components.
+- External egress should be limited to required services.
+
+In practice, you should also account for:
+
+- DNS
+- Monitoring
+- Logging
+- Metrics scraping
+- Service discovery
+- Authentication services
+- Backup systems
+- Required control-plane or node communication
+
+A default-deny policy can expose hidden dependencies that were previously allowed by the cluster's unrestricted networking.
+
+---
+
+## 21. Debugging NetworkPolicy with Cilium
+
+When a connection fails, do not immediately assume the NetworkPolicy is responsible.
+
+Check the application, DNS, Service, EndpointSlice, routing, and Cilium policy state.
+
+### Inspect Kubernetes NetworkPolicies
+
+```bash
+kubectl get networkpolicy -A
+kubectl describe networkpolicy <policy-name> -n <namespace>
+kubectl get networkpolicy <policy-name> -n <namespace> -o yaml
+```
+
+### Inspect Cilium Policies
+
+```bash
+kubectl get ciliumnetworkpolicies -A
+kubectl get ciliumclusterwidenetworkpolicies
+kubectl describe ciliumnetworkpolicy <policy-name> -n <namespace>
+```
+
+### Check Cilium Status
+
+```bash
+cilium status
+```
+
+### Inspect Endpoint Identities and Policy State
+
+On the relevant Cilium agent:
+
+```bash
+cilium-dbg endpoint list
+```
+
+This displays Cilium endpoints, their identities, and policy enforcement status.
+
+### Inspect Policy Decisions
+
+```bash
+cilium-dbg monitor -t policy-verdict
+```
+
+This helps identify whether traffic is allowed, denied, or audited by Cilium policy enforcement.
+
+### Inspect Policy State
+
+```bash
+cilium-dbg policy get
+```
+
+This displays the policy state loaded by the Cilium agent.
+
+### Observe Traffic with Hubble
+
+If Hubble is installed and enabled:
+
+```bash
+hubble observe --verdict DROPPED
+```
+
+To observe traffic related to a particular Pod:
+
+```bash
+hubble observe --pod production/backend
+```
+
+Hubble is especially useful because it provides flow visibility and can show policy verdicts, source and destination identities, and traffic metadata.
+
+**Important:** The exact `cilium-dbg` and Hubble command options can vary by Cilium release. Check the installed version's CLI help when necessary.
+
+---
+
+## 22. NetworkPolicy vs. Ingress and Gateway API
+
+NetworkPolicy and Ingress/Gateway API solve different problems.
+
+| Feature | NetworkPolicy | Ingress / Gateway API |
+|---|---|---|
+| Main purpose | Network access control | Traffic routing and exposure |
+| Primary layers | L3/L4 | Primarily L7 for HTTP routing |
+| Controls | Which endpoints may communicate | Where incoming application traffic is routed |
+| Example | Allow frontend Pods to reach backend Pods on TCP 8080 | Route `/api` to the backend Service |
+| Enforcement | CNI / datapath | Ingress or Gateway implementation |
+
+Example:
+
+Gateway API decides:
+
+```text
+/api     -> backend Service
+/images  -> image Service
+```
+
+NetworkPolicy decides:
+
+```text
+frontend Pods -> backend Pods on TCP 8080: allowed
+other Pods    -> backend Pods: denied
+```
+
+These mechanisms complement each other.
+
+A Gateway API route does not automatically authorize arbitrary Pod-to-Pod traffic, and a NetworkPolicy does not define HTTP routing rules.
+
+---
+
+## 23. Summary
+
+Kubernetes NetworkPolicy provides Pod-level network isolation using label selectors and allow rules.
+
+Key points:
+
+- A CNI must implement NetworkPolicy enforcement.
+- Standard NetworkPolicy is namespace-scoped.
+- `podSelector` identifies the destination Pods protected by the policy.
+- `from` and `to` identify traffic sources and destinations.
+- `namespaceSelector` selects namespaces.
+- `ipBlock` selects IP ranges.
+- Ingress and egress isolation are independent.
+- Standard Kubernetes NetworkPolicy uses additive allow rules and has no explicit deny rules.
+- DNS must be allowed when egress is isolated and applications depend on DNS.
+- Standard NetworkPolicy primarily controls Layer 3 and Layer 4 traffic.
+- Cilium enforces policies using eBPF and endpoint identities.
+- Cilium extends the standard API with DNS, FQDN, Layer 7, entity-based, deny, and host policies.
+- Cilium uses Envoy for supported Layer 7 policy enforcement.
+- NetworkPolicy complements Gateway API and application-level security; it does not replace them.
