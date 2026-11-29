@@ -514,4 +514,104 @@ For normal workloads managed by Deployments or StatefulSets, use scheduler-based
 
 ---
 
+## Node Maintenance: `Cordon` and `Drain`
 
+Kubernetes provides `kubectl cordon` and `kubectl drain` to prepare a node for maintenance, such as operating system upgrades, kernel updates, hardware replacement, or troubleshooting.
+
+These commands have different purposes:
+
+- ### `kubectl cordon`
+
+  Marks a node as **unschedulable**. The scheduler will not place new ordinary Pods on that node, but existing Pods continue running.
+
+  ```bash
+  kubectl cordon worker-1
+  ```
+
+  Check the node's scheduling status:
+
+  ```bash
+  kubectl get nodes
+  ```
+
+  The node will appear with the `SchedulingDisabled` status.
+
+  To allow new Pods to be scheduled on the node again:
+
+  ```bash
+  kubectl uncordon worker-1
+  ```
+
+  **Important:** `cordon` does not evict or stop existing Pods. It only prevents new Pods from being scheduled there.
+
+- ### `kubectl drain`
+
+  Safely evicts eligible Pods from a node so that the node can be taken out of service for maintenance.
+
+  ```bash
+  kubectl drain worker-1
+  ```
+
+  By default, `drain`:
+
+  1. Marks the node as unschedulable, effectively performing a cordon.
+  2. Requests eviction of eligible Pods through the Kubernetes Eviction API.
+  3. Waits for the Pods to terminate.
+  4. Allows workload controllers such as Deployments and StatefulSets to create replacement Pods on other eligible nodes, if possible.
+
+  For example, a Deployment with three replicas may have one Pod on `worker-1`. Draining that node evicts the Pod, and the Deployment controller attempts to create a replacement Pod elsewhere.
+
+  Common options:
+
+  | Option | Purpose |
+  |---|---|
+  | `--ignore-daemonsets` | Allows draining a node that runs DaemonSet Pods. DaemonSet Pods are not evicted by drain and remain on the node. |
+  | `--delete-emptydir-data` | Allows eviction of Pods using `emptyDir` volumes, accepting that their local `emptyDir` data will be lost. |
+  | `--force` | Allows drain to proceed with Pods that are not managed by a recognized controller, subject to other restrictions. |
+  | `--grace-period=SECONDS` | Overrides the Pod termination grace period for evicted Pods. |
+  | `--timeout=TIME` | Sets how long drain waits for the drain operation to complete. |
+
+  Example:
+
+  ```bash
+  kubectl drain worker-1 --ignore-daemonsets --delete-emptydir-data
+  ```
+
+  After maintenance, make the node schedulable again:
+
+  ```bash
+  kubectl uncordon worker-1
+  ```
+
+### **`PodDisruptionBudget`** and drain
+
+A **`PodDisruptionBudget` (PDB)** defines how many replicas of an application must remain available during voluntary disruptions.
+
+For example:
+
+```yaml
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: backend-pdb
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: backend
+```
+
+This PDB requires at least two matching Pods to remain available during voluntary disruptions.
+
+When `kubectl drain` uses the Eviction API, Kubernetes checks applicable PDBs. If evicting a Pod would violate the budget, the eviction can be denied and drain may wait or eventually time out.
+
+A PDB does not guarantee that a replacement Pod can be scheduled successfully. There must still be sufficient cluster capacity and suitable nodes.
+
+**Important distinctions:**
+
+- `cordon`: prevents new Pods from being scheduled on a node.
+- `drain`: cordons the node and evicts eligible Pods for maintenance.
+- `uncordon`: makes the node schedulable again.
+- A PDB helps limit voluntary disruptions; it does not prevent involuntary failures such as a node crashing.
+
+---
