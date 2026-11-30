@@ -628,41 +628,35 @@ The CNI plugin is responsible for enforcing the policy.
 
 For example:
 
-### Calico
+- ### Calico
 
-Calico can enforce network policy using Linux networking mechanisms such as iptables or its eBPF datapath, depending on its configuration.
+  Calico can enforce network policy using Linux networking mechanisms such as iptables or its eBPF datapath, depending on its configuration.
 
-### Cilium
+- ### Cilium
 
-Cilium uses eBPF programs in the Linux kernel to enforce network policy.
+  Cilium uses eBPF programs in the Linux kernel to enforce network policy.
 
-A simplified flow is:
+  A simplified flow is:
 
-```text
-NetworkPolicy resource
-        |
-        v
-Kubernetes API Server
-        |
-        v
-Cilium Agent on each node
-        |
-        v
-Policy evaluation and endpoint identity
-        |
-        v
-eBPF programs and policy maps
-        |
-        v
-Linux kernel packet processing
-        |
-        v
-Traffic allowed or dropped
-```
+  ```text
+  NetworkPolicy resource
+          ↓
+  Kubernetes API Server
+          ↓
+  Cilium Agent on each node
+          ↓
+  Policy evaluation and endpoint identity
+          ↓
+  eBPF programs and policy maps
+          ↓
+  Linux kernel packet processing
+          ↓
+  Traffic allowed or dropped
+  ```
 
-The Cilium agent watches Kubernetes resources and translates applicable policies into enforcement state for the Pods running on its node.
+  The Cilium agent watches Kubernetes resources and translates applicable policies into enforcement state for the Pods running on its node.
 
-The enforcement does not require a separate userspace firewall process to inspect every packet.
+  The enforcement does not require a separate userspace firewall process to inspect every packet.
 
 ### Why eBPF?
 
@@ -674,7 +668,7 @@ Cilium can therefore enforce policies at the kernel networking layer without dep
 
 ---
 
-## 11. Cilium's Identity-Based Policy Model
+## Cilium's Identity-Based Policy Model
 
 One of Cilium's important differences is its identity-based networking model.
 
@@ -714,11 +708,11 @@ This is particularly useful in clusters where Pods move between nodes and receiv
 
 ---
 
-## 12. Cilium Network Policy Resources
+# Cilium Network Policy Resources
 
 Cilium provides two main custom resources for defining extended policies.
 
-### CiliumNetworkPolicy (CNP)
+## CiliumNetworkPolicy (CNP)
 
 A `CiliumNetworkPolicy` applies within a namespace.
 
@@ -773,7 +767,7 @@ k8s:io.kubernetes.pod.namespace: production
 
 matches Pods in the `production` namespace.
 
-### CiliumClusterwideNetworkPolicy (CCNP)
+## CiliumClusterwideNetworkPolicy (CCNP)
 
 A `CiliumClusterwideNetworkPolicy` is not restricted to a single namespace.
 
@@ -801,7 +795,7 @@ A cluster-wide policy can be useful for enforcing organizational security requir
 
 ---
 
-## 13. Cilium Entities
+## Cilium Entities
 
 Cilium provides predefined entities that represent categories of network endpoints.
 
@@ -843,7 +837,7 @@ The exact set of entities and their applicability should be checked against the 
 
 ---
 
-## 14. Cilium Layer 7 Network Policies
+## Cilium Layer 7 Network Policies
 
 Standard Kubernetes NetworkPolicy works at Layer 3 and Layer 4.
 
@@ -868,24 +862,19 @@ A simplified flow:
 
 ```text
 Application Pod
-      |
-      v
+      ↓
 Cilium eBPF policy enforcement
-      |
-      v
+      ↓
 Envoy proxy
-      |
-      v
+      ↓
 HTTP request inspection
-      |
-      v
+      ↓
 Request allowed or rejected
-      |
-      v
+      ↓
 Destination Pod
 ```
 
-### Example: Allow only GET /public
+### Example: Allow only `GET /public`
 
 ```yaml
 apiVersion: cilium.io/v2
@@ -951,8 +940,6 @@ rules:
 ```
 
 This allows matching requests that contain the specified header.
-
-**Important:** L7 policy is not a substitute for application authentication or authorization. It can restrict request characteristics, but it does not automatically establish that a user is authorized to access a resource.
 
 ### Important L7 Considerations
 
