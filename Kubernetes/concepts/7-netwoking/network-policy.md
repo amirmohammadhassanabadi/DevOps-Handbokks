@@ -952,11 +952,11 @@ This allows matching requests that contain the specified header.
 
 ---
 
-## 15. Cilium DNS Policies and FQDN-Based Egress
+## Cilium DNS Policies and FQDN-Based Egress
 
 This is one of the most useful Cilium extensions.
 
-Standard Kubernetes NetworkPolicy cannot express:
+Standard Kubernetes `NetworkPolicy` cannot express:
 
 > Allow this Pod to connect only to `api.github.com`.
 
@@ -967,7 +967,7 @@ Cilium supports DNS-aware policies using:
 - DNS Layer 7 rules
 - `toFQDNs`
 
-### How toFQDNs Works
+### How `toFQDNs` Works
 
 Suppose a Pod needs to access:
 
@@ -985,22 +985,15 @@ Simplified flow:
 
 ```text
 Application Pod
-      |
-      | DNS query: api.github.com
-      v
+      ↓ DNS query: api.github.com
 Cilium DNS proxy
-      |
-      v
+      ↓
 DNS resolver
-      |
-      | DNS response containing IP address
-      v
+      ↓ DNS response containing IP address
 Cilium learns the returned IP
-      |
-      v
+      ↓
 Cilium updates FQDN-derived policy state
-      |
-      v
+      ↓
 Application connects to the learned IP
 ```
 
