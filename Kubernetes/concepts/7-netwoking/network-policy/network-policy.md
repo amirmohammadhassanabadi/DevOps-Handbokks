@@ -1474,3 +1474,123 @@ Key points:
 - Cilium extends the standard API with DNS, FQDN, Layer 7, entity-based, deny, and host policies.
 - Cilium uses Envoy for supported Layer 7 policy enforcement.
 - NetworkPolicy complements Gateway API and application-level security; it does not replace them.
+
+---
+---
+---
+---
+---
+
+# this should be put in `NetworkPolicy Structure` section in `egress` section
+
+1- about this part that you told me, i have question:
+egress:
+  - to:
+      - ipBlock:
+          cidr: 10.20.0.0/16
+    ports:
+      - protocol: TCP
+        port: 443
+what if we wanted to say for example the pods only can talk to service with label X.
+
+Then you should use podSelector or namespaceSelector instead of ipBlock.
+
+But there is an important distinction: a Kubernetes Service is not directly selected by a standard NetworkPolicy. NetworkPolicy selects Pods, not Services.
+
+Let's say you have:
+- An application Pod that needs to communicate with a backend.
+- A Service named backend-service.
+- The Service selects Pods labeled app=backend.
+For example, the backend Service:
+apiVersion: v1
+kind: Service
+metadata:
+  name: backend-service
+spec:
+  selector:
+    app: backend
+  ports:
+    - port: 8080
+      targetPort: 8080
+The backend Pods have this label:
+labels:
+  app: backend
+You can allow egress from your application Pods to those backend Pods using:
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-backend-egress
+  namespace: production
+spec:
+  podSelector:
+    matchLabels:
+      app: frontend
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: backend
+      ports:
+        - protocol: TCP
+          port: 8080
+What does this mean?
+Source
+Frontend Pod
+
+app=frontend
+Allowed
+TCP port 8080
+Destination
+Backend Pods
+
+app=backend
+The frontend Pods can initiate TCP connections to backend Pods on port 8080. Other destinations are not allowed by this policy if egress is isolated and no other policy allows them.
+What if the backend Service is in another namespace?
+Suppose the backend is in the backend namespace. You need both selectors:
+egress:
+  - to:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: backend
+        podSelector:
+          matchLabels:
+            app: backend
+    ports:
+      - protocol: TCP
+        port: 8080
+Here, both conditions must match:
+- Namespace must be backend.
+- Pod must have app=backend.
+Important: Does this mean traffic is allowed only through that Service?
+No. This is an important limitation.
+
+The policy allows traffic to the selected backend Pods on port 8080, regardless of whether the frontend accesses them through:
+- The backend Service's ClusterIP.
+- The backend Pod IP directly.
+- Another Service that selects the same Pods.
+Standard NetworkPolicy does not identify a Service by its name or label. It controls traffic based on the actual endpoints and network addresses involved.
+
+What about Cilium?
+
+Cilium also provides toServices in CiliumNetworkPolicy, which lets you express egress access using a Kubernetes Service reference.
+
+For example:
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: allow-backend-service
+  namespace: production
+spec:
+  endpointSelector:
+    matchLabels:
+      app: frontend
+  egress:
+    - toServices:
+        - k8sService:
+            serviceName: backend-service
+            namespace: backend
+This is a Cilium-specific extension. Cilium tracks the Service's selected backend endpoints and applies the policy accordingly. It is useful when you want to express the policy in terms of a Kubernetes Service rather than manually selecting its Pods.
+
+My recommendation: For portable Kubernetes policies, use namespaceSelector + podSelector. When working specifically with Cilium, learn toServices as an additional option. Remember that neither approach is an application-level authorization mechanism; it controls network reachability.
