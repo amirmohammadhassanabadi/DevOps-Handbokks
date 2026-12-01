@@ -45,6 +45,10 @@ All content is written, tested, and continuously improved as part of my learning
         - topology constraints 
         - priority classes 
         - resource management for DaemonSets
+- ResourceQuota → Resource management 
+- NetworkPolicy → Networking 
+- PodDisruptionBudget → Availability/disruptions
+
 
 ## Ansible
 - Inventory management
